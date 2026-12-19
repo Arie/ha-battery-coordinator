@@ -205,6 +205,12 @@ class PermissionFSM:
         # The PIB (mode, permissions) SETPOINT last emitted, so a change of
         # band re-issues them and an unchanged band stays quiet.
         self._setpoint_pib: tuple[str, list[str] | None] | None = None
+        # Whether the PIBs may cover the house at a 0 setpoint. Cleared by a
+        # charge setpoint, set by a discharge setpoint or a Zendure at its
+        # floor. Deliberately not reset on leaving SETPOINT: an inhibit gate
+        # interrupting the setpoint must not make them dump what they hold.
+        # Starts released, which is what a brain with no history did before.
+        self._setpoint_pibs_released: bool = True
         # One-shot: the next _should_send must go out regardless of deltas.
         self._force_send: bool = False
 
@@ -704,16 +710,40 @@ class PermissionFSM:
             return 0
         return max(-self.max_discharge, min(self.max_charge, sp))
 
+    def _update_setpoint_pib_release(self, sp: int, zen_soc: float) -> None:
+        """Latch whether the PIBs may discharge at a 0 setpoint.
+
+        The optimiser plans the Zendure alone, so a 0 says nothing about
+        the PIBs. Letting them cover the house at every 0 emptied them
+        right after each grid charge, hours before the dear period the
+        Zendure was being held for. They take their timing from the
+        Zendure instead: a charge setpoint holds them, the Zendure's first
+        discharge releases them until the next charge. They cannot join
+        that discharge itself when it exports (P1 is negative, so zero mode
+        has nothing to cover); the release is what lets them take over the
+        house between and after the Zendure's export blocks.
+
+        A Zendure at its floor will not be sent to discharge and so cannot
+        give the signal; the PIBs are then the only store left and are
+        released too. It is a latch, not a level, so a SOC reading
+        wobbling around the floor does not flip the permissions.
+        """
+        if sp > 0:
+            self._setpoint_pibs_released = False
+        elif sp < 0 or zen_soc <= self.zen_soc_min:
+            self._setpoint_pibs_released = True
+
     def _setpoint_pib_for(self, sp: int, zen_power: float, curtail: bool = False) -> tuple[str, list[str] | None]:
         """PIB (mode, permissions) that follow a setpoint as closely as they can.
 
         The PIBs have no watt setpoint, so they approximate the optimiser's
         intent per direction:
-          0                 -> zero, discharge only: the optimiser plans the
-                               Zendure alone, so its hold is the Zendure's.
-                               The PIBs keep covering the house but never
-                               charge. Held in standby until the Zendure has
-                               actually stopped.
+          0, released       -> zero, discharge only: the PIBs cover the
+                               house but never charge. Held in standby until
+                               the Zendure has actually stopped.
+          0, not released   -> standby: the Zendure is being held for a
+                               dearer hour and so are they (see
+                               _update_setpoint_pib_release).
           0 .. partial, while curtailing
                             -> zero, charge only: exporting costs money, so
                                the PIBs soak surplus the optimiser did not
@@ -736,7 +766,9 @@ class PermissionFSM:
             return "zero", ["charge_allowed"]
         if sp > 0:
             return "zero", ["charge_allowed"]
-        if sp < 0 or abs(zen_power) < PILOT_W:
+        if sp < 0:
+            return "zero", ["discharge_allowed"]
+        if self._setpoint_pibs_released and abs(zen_power) < PILOT_W:
             return "zero", ["discharge_allowed"]
         return "standby", None
 
@@ -795,6 +827,7 @@ class PermissionFSM:
         # (folded into _setpoint_for), but above the transition table.
         sp = self._setpoint_for(r)
         if sp is not None:
+            self._update_setpoint_pib_release(sp, r.zen_soc)
             pib = self._setpoint_pib_for(sp, r.zen_power, r.curtail_export or r.import_pays)
             self._setpoint_w = sp
             if self.state != State.SETPOINT or pib != self._setpoint_pib:

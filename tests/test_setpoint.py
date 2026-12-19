@@ -70,13 +70,13 @@ class TestSetpointDirection:
         assert _perms(ds) == [("zero", ["discharge_allowed"])]
 
     def test_zero_setpoint_waits_for_the_zendure_to_stop_before_pibs_discharge(self):
-        """Charge -> hold: until the Zendure has ramped down, discharging PIBs
-        would read its grid import as load and feed it."""
+        """Restart into a hold with the Zendure still charging: until it has
+        ramped down, discharging PIBs would read its grid import as load and
+        feed it."""
         brain = _brain()
-        _run(brain, _r(p1=1500, zen_power=1500, setpoint=1500), ticks=5)
-        ds = _run(brain, _r(p1=1500, zen_power=1500, setpoint=0), ticks=3, t0=5)
+        ds = _run(brain, _r(p1=1500, zen_power=1500, setpoint=0), ticks=3)
         assert _perms(ds) == [("standby", None)]
-        ds = _run(brain, _r(p1=400, zen_power=0, setpoint=0), ticks=3, t0=8)
+        ds = _run(brain, _r(p1=400, zen_power=0, setpoint=0), ticks=3, t0=3)
         assert _perms(ds) == [("zero", ["discharge_allowed"])]
 
     def test_full_rate_charge_setpoint_sends_pibs_to_full(self):
@@ -96,6 +96,85 @@ class TestSetpointDirection:
         ds = _run(brain, _r(setpoint=2400), ticks=5)
         ds += _run(brain, _r(setpoint=1200), ticks=5, t0=5)
         assert _perms(ds) == [("to_full", ["charge_allowed"]), ("zero", ["charge_allowed"])]
+
+
+class TestPibsFollowTheZendureIntoDischarge:
+    """At 0 the optimiser holds the Zendure for a dearer hour. The PIBs are
+    not in its model, so they take their timing from the Zendure: what was
+    just charged is held until the Zendure is sent to discharge.
+
+    Live on 2026-12-19: charged to 50% by 07:15, the PIBs were empty again
+    by 10:00 while the Zendure kept its 62% for the evening peak.
+    """
+
+    def test_hold_after_a_charge_keeps_the_pibs_in_standby(self):
+        brain = _brain(max_charge_w=2400)
+        _run(brain, _r(p1=4000, zen_power=2400, pibs=(800, 800), setpoint=2400), ticks=5)
+        ds = _run(brain, _r(p1=600, zen_power=0, setpoint=0), ticks=30, t0=5)
+        assert ds[-1].target == 0
+        assert _perms(ds) == [("standby", None)]
+
+    def test_hold_after_a_partial_charge_keeps_the_pibs_in_standby(self):
+        brain = _brain()
+        _run(brain, _r(setpoint=800, zen_power=800), ticks=5)
+        ds = _run(brain, _r(p1=600, zen_power=0, setpoint=0), ticks=30, t0=5)
+        assert _perms(ds) == [("standby", None)]
+
+    def test_zendure_discharge_releases_the_pibs_for_the_following_hold(self):
+        brain = _brain()
+        _run(brain, _r(setpoint=2400, zen_power=2400), ticks=5)
+        ds = _run(brain, _r(p1=600, setpoint=0), ticks=5, t0=5)
+        ds += _run(brain, _r(p1=-1800, zen_power=-2400, setpoint=-2400), ticks=5, t0=10)
+        # Zendure still ramping down from its export: the PIBs wait for it.
+        ds += _run(brain, _r(p1=-1800, zen_power=-2400, setpoint=0), ticks=2, t0=15)
+        ds += _run(brain, _r(p1=600, zen_power=0, setpoint=0), ticks=30, t0=17)
+        assert _perms(ds) == [
+            ("standby", None),
+            ("zero", ["discharge_allowed"]),
+            ("standby", None),
+            ("zero", ["discharge_allowed"]),
+        ]
+
+    def test_released_pibs_stay_released_until_the_next_charge(self):
+        brain = _brain()
+        _run(brain, _r(zen_power=-2400, setpoint=-2400), ticks=5)
+        _run(brain, _r(p1=600, setpoint=0), ticks=5, t0=5)
+        ds = _run(brain, _r(setpoint=800, zen_power=800), ticks=5, t0=10)
+        ds += _run(brain, _r(p1=600, setpoint=0), ticks=5, t0=15)
+        assert _perms(ds) == [("zero", ["charge_allowed"]), ("standby", None)]
+
+    def test_zendure_at_its_floor_releases_the_pibs(self):
+        """An empty Zendure will never be sent to discharge, so it cannot
+        give the signal; the PIBs are the only store left."""
+        brain = _brain(zen_soc_min=10)
+        _run(brain, _r(setpoint=800, zen_power=800, zen_soc=10), ticks=5)
+        ds = _run(brain, _r(p1=600, zen_power=0, zen_soc=10, setpoint=0), ticks=30, t0=5)
+        assert _perms(ds) == [("zero", ["discharge_allowed"])]
+
+    def test_floor_release_does_not_flap_when_the_soc_reading_wobbles(self):
+        brain = _brain(zen_soc_min=10)
+        _run(brain, _r(setpoint=800, zen_power=800, zen_soc=10), ticks=5)
+        ds = []
+        for i in range(40):
+            ds.append(brain.decide(_r(p1=600, zen_soc=10 + i % 2, setpoint=0), t=5 + i))
+        assert _perms(ds) == [("zero", ["discharge_allowed"])]
+
+    def test_the_hold_survives_a_gate_interrupting_the_setpoint(self):
+        """hold_battery_soc while the car charges cancels the setpoint; when
+        it lifts, the PIBs must not dump what they were holding."""
+        brain = _brain()
+        _run(brain, _r(setpoint=2400, zen_power=2400), ticks=5)
+        _run(brain, _r(p1=600, setpoint=0), ticks=5, t0=5)
+        _run(brain, _r(p1=9000, setpoint=0, inhibit_discharge=True), ticks=5, t0=10)
+        ds = _run(brain, _r(p1=600, setpoint=0), ticks=30, t0=15)
+        assert _perms(ds) == [("standby", None)]
+
+    def test_closed_loop_held_pibs_do_not_cover_the_house(self):
+        brain = _brain()
+        _closed_loop(brain, load_w=400, ticks=60, setpoint=2400)
+        p1, zen, pib = _closed_loop(brain, load_w=600, ticks=120, setpoint=0, t0=60)[-1]
+        assert abs(zen) < 1 and abs(pib) < 1
+        assert abs(p1 - 600) < 5
 
 
 class TestSetpointLimits:
